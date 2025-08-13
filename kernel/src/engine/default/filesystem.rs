@@ -45,7 +45,34 @@ impl<E: TaskExecutor> StorageHandler for ObjectStoreStorageHandler<E> {
         // Unfortunately, `Path` provides no easy way to check whether a name is directory-like,
         // because it strips trailing /, so we're reduced to manually checking the original URL.
         let offset = Path::from_url_path(path.path())?;
-        let prefix = if path.path().ends_with('/') {
+
+        // For Unity Catalog managed tables with restricted S3 permissions, we need to use the
+        // full table path as the prefix to ensure ListBucket works with the restricted permissions.
+        // Check if this looks like a UC managed table path (contains specific patterns)
+        let path_str = path.path();
+        let is_uc_managed_path = path_str.contains("/tables/")
+            && path_str.contains("/_delta_log/")
+            && path.scheme() == "s3";
+
+        let prefix = if is_uc_managed_path {
+            // For UC managed tables, use the full table path up to _delta_log/ as the prefix
+            // This ensures we only list within the table's allowed path
+            if let Some(delta_log_idx) = path_str.find("/_delta_log/") {
+                let table_path = &path_str[..delta_log_idx + "/_delta_log/".len()];
+                Path::from(table_path)
+            } else if path.path().ends_with('/') {
+                offset.clone()
+            } else {
+                let mut parts = offset.parts().collect_vec();
+                if parts.pop().is_none() {
+                    return Err(Error::Generic(format!(
+                        "Offset path must not be a root directory. Got: '{}'",
+                        path.as_str()
+                    )));
+                }
+                Path::from_iter(parts)
+            }
+        } else if path.path().ends_with('/') {
             offset.clone()
         } else {
             let mut parts = offset.parts().collect_vec();

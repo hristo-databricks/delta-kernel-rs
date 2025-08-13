@@ -155,6 +155,7 @@ fn print_scan_file(
     _: &mut (),
     path: &str,
     size: i64,
+    _modification_time: i64,
     stats: Option<Stats>,
     dv_info: DvInfo,
     transform: Option<ExpressionRef>,

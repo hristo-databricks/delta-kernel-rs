@@ -7,6 +7,7 @@ use crate::actions::domain_metadata::domain_metadata_configuration;
 use crate::actions::set_transaction::SetTransactionScanner;
 use crate::actions::{Metadata, Protocol, INTERNAL_DOMAIN_PREFIX};
 use crate::checkpoint::CheckpointWriter;
+use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::listed_log_files::ListedLogFiles;
 use crate::log_segment::LogSegment;
 use crate::scan::ScanBuilder;
@@ -16,6 +17,7 @@ use crate::table_features::ColumnMappingMode;
 use crate::table_properties::TableProperties;
 use crate::transaction::Transaction;
 use crate::utils::calculate_transaction_expiration_timestamp;
+use crate::utils::try_parse_uri;
 use crate::{DeltaResult, Engine, Error, Version};
 use delta_kernel_derive::internal_api;
 
@@ -64,6 +66,83 @@ impl Snapshot {
             log_segment,
             table_configuration,
         }
+    }
+
+    /// Create a new [`Snapshot`] instance for the given version by parsing the given uri string.
+    ///
+    /// # Parameters
+    ///
+    /// - `table_root`: string-encoded URI pointing at the table root (where `_delta_log` folder is
+    ///   located)
+    /// - `engine`: Implementation of [`Engine`] apis.
+    /// - `version`: target version of the [`Snapshot`]. None will create a snapshot at the latest
+    ///   version of the table.
+    pub fn try_from_uri(
+        uri: impl AsRef<str>,
+        engine: &dyn Engine,
+        version: Option<Version>,
+    ) -> DeltaResult<Self> {
+        let url = try_parse_uri(uri)?;
+        Self::try_new(url, engine, version)
+    }
+
+    /// Create a new [`Snapshot`] instance for the given version.
+    ///
+    /// # Parameters
+    ///
+    /// - `table_root`: url pointing at the table root (where `_delta_log` folder is located)
+    /// - `engine`: Implementation of [`Engine`] apis.
+    /// - `version`: target version of the [`Snapshot`]. None will create a snapshot at the latest
+    ///   version of the table.
+    pub fn try_new(
+        table_root: Url,
+        engine: &dyn Engine,
+        version: Option<Version>,
+    ) -> DeltaResult<Self> {
+        let storage = engine.storage_handler();
+        let log_root = table_root.join("_delta_log/")?;
+
+        let log_segment = LogSegment::for_snapshot(storage.as_ref(), log_root, version)?;
+
+        // try_new_from_log_segment will ensure the protocol is supported
+        Self::try_new_from_log_segment(table_root, log_segment, engine)
+    }
+
+    /// Create a new [`Snapshot`] instance without listing files, for Unity Catalog managed tables.
+    /// This is useful when we know the version from UC's get_commits API and have limited S3 permissions.
+    ///
+    /// # Parameters
+    ///
+    /// - `table_root`: url pointing at the table root (where `_delta_log` folder is located)
+    /// - `engine`: Implementation of [`Engine`] apis.
+    /// - `known_version`: The known current version of the table (from UC get_commits API)
+    pub fn try_new_without_listing(
+        table_root: Url,
+        engine: &dyn Engine,
+        known_version: Version,
+    ) -> DeltaResult<Self> {
+        // Debug logging to understand path handling
+        eprintln!(
+            "DEBUG: try_new_without_listing called with table_root: {}",
+            table_root
+        );
+
+        // Ensure table_root ends with a slash so join works correctly
+        let mut table_root_str = table_root.as_str().to_string();
+        if !table_root_str.ends_with('/') {
+            table_root_str.push('/');
+        }
+        let table_root_with_slash = Url::parse(&table_root_str)?;
+
+        let log_root = table_root_with_slash.join("_delta_log/")?;
+        eprintln!("DEBUG: log_root after join: {}", log_root);
+
+        // Create a minimal LogSegment without listing files
+        // We only need the version information for append-only writes
+        let log_segment = LogSegment::for_uc_managed_table(log_root.clone(), known_version)?;
+
+        // try_new_from_log_segment will ensure the protocol is supported
+        Self::try_new_from_log_segment(table_root, log_segment, engine)
     }
 
     /// Create a new [`Snapshot`] instance from an existing [`Snapshot`]. This is useful when you

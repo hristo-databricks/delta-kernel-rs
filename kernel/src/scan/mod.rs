@@ -275,6 +275,12 @@ pub struct ScanResult {
     /// Raw row mask.
     // TODO(nick) this should be allocated by the engine
     pub(crate) raw_mask: Option<Vec<bool>>,
+    /// Original row indices in the parquet file for each row in raw_data.
+    /// This is needed when using deletion vectors to know the actual positions
+    /// of visible rows in the original parquet file.
+    pub raw_row_indices: Option<Vec<usize>>,
+    /// The file path this data was read from. This is the relative path from the table root.
+    pub file_path: String,
 }
 
 impl ScanResult {
@@ -721,6 +727,7 @@ impl Scan {
             batches: &mut Vec<ScanFile>,
             path: &str,
             size: i64,
+            _modification_time: i64,
             _: Option<Stats>,
             dv_info: DvInfo,
             transform: Option<ExpressionRef>,
@@ -778,7 +785,9 @@ impl Scan {
                     None,
                 )?;
 
-                let engine = engine.clone(); // Arc clone
+                // Arc clones
+                let engine = engine.clone();
+                let mut block_idx: usize = 0;
                 Ok(read_result_iter.map(move |read_result| -> DeltaResult<_> {
                     let read_result = read_result?;
                     // transform the physical data into the correct logical form
@@ -796,9 +805,34 @@ impl Scan {
                     // to `rest` in a moment anyway
                     let mut sv = selection_vector.take();
                     let rest = split_vector(sv.as_mut(), len, None);
+
+                    // Track original row indices in the parquet file
+                    // The data returned includes ALL rows from the parquet file, and the mask
+                    // tells us which ones are valid (not deleted). We need to track the original
+                    // indices so we know which parquet row each piece of data corresponds to.
+                    let raw_row_indices = if let Some(ref mask) = sv {
+                        let mut full_mask = mask.clone();
+                        full_mask.resize(len, true);
+
+                        // We have a mask, so track which indices are included
+                        let mut indices = Vec::with_capacity(len);
+                        for (idx, &included) in full_mask.iter().enumerate().take(len) {
+                            if included {
+                                indices.push(idx + block_idx);
+                            }
+                        }
+                        Some(indices)
+                    } else {
+                        // No mask means all rows are included - return sequential indices
+                        Some((0..len).collect())
+                    };
+                    block_idx = block_idx + len;
+
                     let result = ScanResult {
                         raw_data: logical,
                         raw_mask: sv,
+                        raw_row_indices,
+                        file_path: scan_file.path.clone(),
                     };
                     selection_vector = rest;
                     Ok(result)
@@ -1233,6 +1267,7 @@ mod tests {
             paths: &mut Vec<String>,
             path: &str,
             _size: i64,
+            _modification_time: i64,
             _: Option<Stats>,
             dv_info: DvInfo,
             _transform: Option<ExpressionRef>,

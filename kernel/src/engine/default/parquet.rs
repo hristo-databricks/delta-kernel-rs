@@ -5,7 +5,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::arrow::array::builder::{MapBuilder, MapFieldNames, StringBuilder};
+use crate::arrow::array::{new_null_array, ArrayRef, Int32Array, StructArray};
 use crate::arrow::array::{BooleanArray, Int64Array, RecordBatch, StringArray};
+use crate::arrow::datatypes::{DataType as ArrowDataType, Field, Fields};
 use crate::parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
 };
@@ -14,6 +16,7 @@ use crate::parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatc
 use futures::StreamExt;
 use object_store::path::Path;
 use object_store::DynObjectStore;
+use rand::{thread_rng, RngCore};
 use uuid::Uuid;
 
 use super::file_stream::{FileOpenFuture, FileOpener, FileStream};
@@ -28,6 +31,39 @@ use crate::{
     DeltaResult, EngineData, Error, FileDataReadResultIterator, FileMeta, ParquetHandler,
     PredicateRef,
 };
+
+/// Create a Z85-encoded deletion vector from row indices
+/// Returns (z85_encoded_string, size_before_encoding, cardinality)  
+/// Uses the same format as delta-kernel-rs expects: magic number + RoaringTreemap data
+fn create_deletion_vector_z85(deleted_row_indices: &[u32]) -> DeltaResult<(String, i32, i64)> {
+    use roaring::RoaringTreemap;
+    use std::io::Write;
+    use z85::encode;
+
+    // Create RoaringTreemap from row indices (convert u32 to u64 for TreeMap)
+    let mut treemap = RoaringTreemap::new();
+    for &row_idx in deleted_row_indices {
+        treemap.insert(row_idx as u64);
+    }
+
+    // Create the proper format: magic number + serialized treemap
+    let mut buf = Vec::new();
+    let magic: u32 = 1681511377; // Same magic number used by delta-kernel-rs
+    buf.write_all(&magic.to_le_bytes())
+        .map_err(|e| Error::generic(format!("Failed to write magic number: {}", e)))?;
+
+    treemap
+        .serialize_into(&mut buf)
+        .map_err(|e| Error::generic(format!("Failed to serialize RoaringTreemap: {}", e)))?;
+
+    // Z85 encode the entire buffer (magic + data)
+    let z85_encoded = encode(&buf);
+
+    let size_before_encoding = buf.len() as i32;
+    let cardinality = deleted_row_indices.len() as i64;
+
+    Ok((z85_encoded, size_before_encoding, cardinality))
+}
 
 #[derive(Debug)]
 pub struct DefaultParquetHandler<E: TaskExecutor> {
@@ -55,11 +91,58 @@ impl DataFileMetadata {
         }
     }
 
+    /// Create DataFileMetadata for an existing file with specified path and metadata
+    /// Used for creating metadata without actually writing a new parquet file
+    pub fn for_existing_file(
+        file_path: String,
+        size: u64,
+        modification_time: i64,
+        num_records: usize,
+    ) -> Self {
+        let location = url::Url::parse(&format!("file:///{}", file_path))
+            .unwrap_or_else(|_| url::Url::parse("file:///unknown.parquet").unwrap());
+        let file_meta = FileMeta::new(location, modification_time, size);
+        Self {
+            file_meta,
+            num_records,
+        }
+    }
+
+    pub fn as_remove_record_batch(&self) -> DeltaResult<Box<dyn EngineData>> {
+        // This works on a single file level...
+        // How can I get this to work for multiple files?
+        let DataFileMetadata {
+            file_meta,
+            num_records: _,
+        } = self;
+        let remove_files_schema = crate::transaction::remove_files_schema();
+
+        let path = Arc::new(StringArray::from(vec![file_meta.location.to_string()]));
+        let data_change = Arc::new(BooleanArray::from(vec![true]));
+        let deletion_timestamp = Arc::new(Int64Array::from(vec![file_meta.last_modified]));
+
+        Ok(Box::new(ArrowEngineData::new(RecordBatch::try_new(
+            Arc::new(remove_files_schema.as_ref().try_into_arrow()?),
+            vec![path, deletion_timestamp, data_change],
+        )?)))
+    }
+
     // convert DataFileMetadata into a record batch which matches the 'add_files_schema' schema
     fn as_record_batch(
         &self,
         partition_values: &HashMap<String, String>,
         data_change: bool,
+    ) -> DeltaResult<Box<dyn EngineData>> {
+        self.as_record_batch_with_dv(partition_values, data_change, None, None, None)
+    }
+
+    fn as_record_batch_with_dv(
+        &self,
+        partition_values: &HashMap<String, String>,
+        data_change: bool,
+        dv_serialized: Option<String>, // z85 encoded
+        dv_size_before_encoding: Option<i32>,
+        dv_cardinality: Option<i64>, // number of removed rows in dv.
     ) -> DeltaResult<Box<dyn EngineData>> {
         let DataFileMetadata {
             file_meta:
@@ -73,7 +156,12 @@ impl DataFileMetadata {
         let add_files_schema = crate::transaction::add_files_schema();
 
         // create the record batch of the write metadata
-        let path = Arc::new(StringArray::from(vec![location.to_string()]));
+        // For Delta format compatibility, store only the relative filename, not the full URL
+        let filename = location
+            .path_segments()
+            .and_then(|segments| segments.last())
+            .unwrap_or("unknown.parquet");
+        let path = Arc::new(StringArray::from(vec![filename.to_string()]));
         let key_builder = StringBuilder::new();
         let val_builder = StringBuilder::new();
         let names = MapFieldNames {
@@ -97,17 +185,67 @@ impl DataFileMetadata {
         let modification_time = Arc::new(Int64Array::from(vec![*last_modified]));
         let num_records = Arc::new(Int64Array::from(vec![*num_records as i64]));
 
-        Ok(Box::new(ArrowEngineData::new(RecordBatch::try_new(
-            Arc::new(add_files_schema.as_ref().try_into_arrow()?),
-            vec![
-                path,
-                partitions,
-                size,
-                modification_time,
-                data_change,
-                num_records,
-            ],
-        )?)))
+        // dv proto
+        if let Some(dv_serialized) = dv_serialized {
+            let fields: Fields = vec![
+                Arc::new(Field::new("storageType", ArrowDataType::Utf8, false)),
+                Arc::new(Field::new("pathOrInlineDv", ArrowDataType::Utf8, false)),
+                Arc::new(Field::new("offset", ArrowDataType::Int32, true)),
+                Arc::new(Field::new("sizeInBytes", ArrowDataType::Int32, false)),
+                Arc::new(Field::new("cardinality", ArrowDataType::Int64, false)),
+            ]
+            .into();
+
+            let cols: Vec<ArrayRef> = vec![
+                Arc::new(StringArray::from(vec!["i"])), // inline DV
+                Arc::new(StringArray::from(vec![dv_serialized])),
+                Arc::new(Int32Array::from(vec![None::<i32>])),
+                Arc::new(Int32Array::from(vec![
+                    (dv_size_before_encoding.unwrap_or(0)),
+                ])),
+                Arc::new(Int64Array::from(vec![(dv_cardinality.unwrap_or(0))])),
+            ];
+
+            let dv: Arc<StructArray> = Arc::new(StructArray::new(fields, cols, None));
+
+            // Don't create stats and tags - generate_adds will handle them
+            Ok(Box::new(ArrowEngineData::new(RecordBatch::try_new(
+                Arc::new(add_files_schema.as_ref().try_into_arrow()?),
+                vec![
+                    path,
+                    partitions,
+                    size,
+                    modification_time,
+                    data_change,
+                    num_records.clone(),
+                    dv,
+                ],
+            )?)))
+        } else {
+            // Don't create stats and tags - generate_adds will handle them
+            let dv_fields: Fields = vec![
+                Arc::new(Field::new("storageType", ArrowDataType::Utf8, false)),
+                Arc::new(Field::new("pathOrInlineDv", ArrowDataType::Utf8, false)),
+                Arc::new(Field::new("offset", ArrowDataType::Int32, true)),
+                Arc::new(Field::new("sizeInBytes", ArrowDataType::Int32, false)),
+                Arc::new(Field::new("cardinality", ArrowDataType::Int64, false)),
+            ]
+            .into();
+            let dv_type = ArrowDataType::Struct(dv_fields);
+            let dv: ArrayRef = new_null_array(&dv_type, 1);
+            Ok(Box::new(ArrowEngineData::new(RecordBatch::try_new(
+                Arc::new(add_files_schema.as_ref().try_into_arrow()?),
+                vec![
+                    path,
+                    partitions,
+                    size,
+                    modification_time,
+                    data_change,
+                    num_records.clone(),
+                    dv,
+                ],
+            )?)))
+        }
     }
 }
 
@@ -151,7 +289,13 @@ impl<E: TaskExecutor> DefaultParquetHandler<E> {
             .len()
             .try_into()
             .map_err(|_| Error::generic("unable to convert usize to u64"))?;
-        let name: String = format!("{}.parquet", Uuid::new_v4());
+        // Generate UUID using Builder with explicit random bytes to ensure uniqueness
+        let mut rng = thread_rng();
+        let mut bytes = [0u8; 16];
+        rng.fill_bytes(&mut bytes);
+        let uuid = Uuid::from_bytes(bytes);
+        let name: String = format!("{}.parquet", uuid);
+        println!("delta-kernel-rs: Generated parquet filename: {}", name);
         // fail if path does not end with a trailing slash
         if !path.path().ends_with('/') {
             return Err(Error::generic(format!(
@@ -191,6 +335,127 @@ impl<E: TaskExecutor> DefaultParquetHandler<E> {
     ) -> DeltaResult<Box<dyn EngineData>> {
         let parquet_metadata = self.write_parquet(path, data).await?;
         parquet_metadata.as_record_batch(&partition_values, data_change)
+    }
+
+    pub async fn write_parquet_file_with_dv(
+        &self,
+        path: &url::Url,
+        data: Box<dyn EngineData>,
+        partition_values: HashMap<String, String>,
+        data_change: bool,
+        dv_serialized: String, // z85 encoded
+        dv_size_before_encoding: i32,
+        dv_cardinality: i64, // number of removed rows in dv.
+    ) -> DeltaResult<Box<dyn EngineData>> {
+        let parquet_metadata = self.write_parquet(path, data).await?;
+        parquet_metadata.as_record_batch_with_dv(
+            &partition_values,
+            data_change,
+            Some(dv_serialized),
+            Some(dv_size_before_encoding),
+            Some(dv_cardinality),
+        )
+    }
+
+    pub async fn write_remove_parquet_file(
+        &self,
+        file_meta: &crate::FileMeta,
+    ) -> DeltaResult<Box<dyn EngineData>> {
+        let parquet_metadata = DataFileMetadata::new(file_meta.clone(), 0); // num_records not needed for remove
+        parquet_metadata.as_remove_record_batch()
+    }
+
+    /// Create metadata for existing file with deletion vector attached
+    /// Does NOT write new parquet data - only creates metadata entries
+    pub async fn create_dv_metadata_for_existing_file(
+        &self,
+        existing_file_path: &str,
+        file_size: u64,
+        modification_time: i64,
+        num_records: usize,
+        deleted_row_indices: &[u32],
+        partition_values: HashMap<String, String>,
+    ) -> DeltaResult<Box<dyn EngineData>> {
+        // Create deletion vector from row indices
+        let (dv_serialized_z85, dv_size_before_encoding, cardinality) =
+            create_deletion_vector_z85(deleted_row_indices)?;
+
+        let parquet_metadata = DataFileMetadata::for_existing_file(
+            existing_file_path.to_string(),
+            file_size,
+            modification_time,
+            num_records,
+        );
+
+        parquet_metadata.as_record_batch_with_dv(
+            &partition_values,
+            true, // data_change
+            Some(dv_serialized_z85),
+            Some(dv_size_before_encoding),
+            Some(cardinality),
+        )
+    }
+
+    /// Write new data and return metadata that reuses an existing file path
+    /// Used when we want to "replace" a file at the exact same path
+    pub async fn write_parquet_file_at_path(
+        &self,
+        target_file_path: &str, // Exact path to use
+        base_path: &url::Url,   // Base directory
+        data: Box<dyn EngineData>,
+        partition_values: HashMap<String, String>,
+        data_change: bool,
+        dv_serialized: Option<String>,
+        dv_size_before_encoding: Option<i32>,
+        dv_cardinality: Option<i64>,
+    ) -> DeltaResult<Box<dyn EngineData>> {
+        let batch: Box<_> = ArrowEngineData::try_from_engine_data(data)?;
+        let record_batch = batch.record_batch();
+
+        let mut buffer = vec![];
+        let mut writer = ArrowWriter::try_new(&mut buffer, record_batch.schema(), None)?;
+        writer.write(record_batch)?;
+        writer.close()?; // writer must be closed to write footer
+
+        let size: u64 = buffer
+            .len()
+            .try_into()
+            .map_err(|_| Error::generic("unable to convert usize to u64"))?;
+
+        // Use the specified target file path instead of generating UUID
+        let path = base_path.join(target_file_path)?;
+        println!("delta-kernel-rs: Writing to specified path: {}", path);
+
+        self.store
+            .put(&Path::from_url_path(path.path())?, buffer.into())
+            .await?;
+
+        let metadata = self.store.head(&Path::from_url_path(path.path())?).await?;
+        let modification_time = metadata.last_modified.timestamp_millis();
+        if size != metadata.size {
+            return Err(Error::generic(format!(
+                "Size mismatch after writing parquet file: expected {}, got {}",
+                size, metadata.size
+            )));
+        }
+
+        let file_meta = FileMeta::new(path, modification_time, size);
+        let num_records = record_batch.num_rows();
+        let parquet_metadata = DataFileMetadata::new(file_meta, num_records);
+
+        if let (Some(dv_z85), Some(dv_size), Some(dv_card)) =
+            (dv_serialized, dv_size_before_encoding, dv_cardinality)
+        {
+            parquet_metadata.as_record_batch_with_dv(
+                &partition_values,
+                data_change,
+                Some(dv_z85),
+                Some(dv_size),
+                Some(dv_card),
+            )
+        } else {
+            parquet_metadata.as_record_batch(&partition_values, data_change)
+        }
     }
 }
 

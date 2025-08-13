@@ -52,6 +52,21 @@ impl DvInfo {
         self.deletion_vector.is_some()
     }
 
+    /// Get the deletion vector descriptor if one exists
+    pub fn get_deletion_vector(&self) -> Option<&DeletionVectorDescriptor> {
+        self.deletion_vector.as_ref()
+    }
+
+    /// Get a cloned deletion vector descriptor if one exists
+    pub fn clone_deletion_vector(&self) -> Option<DeletionVectorDescriptor> {
+        self.deletion_vector.clone()
+    }
+
+    /// Get a reference to the deletion vector descriptor if one exists
+    pub fn as_deletion_vector(&self) -> Option<&DeletionVectorDescriptor> {
+        self.deletion_vector.as_ref()
+    }
+
     pub(crate) fn get_treemap(
         &self,
         engine: &dyn Engine,
@@ -117,6 +132,7 @@ pub type ScanCallback<T> = fn(
     context: &mut T,
     path: &str,
     size: i64,
+    modification_time: i64,
     stats: Option<Stats>,
     dv_info: DvInfo,
     transform: Option<ExpressionRef>,
@@ -193,6 +209,7 @@ impl<T> RowVisitor for ScanFileVisitor<'_, T> {
             // Since path column is required, use it to detect presence of an Add action
             if let Some(path) = getters[0].get_opt(row_index, "scanFile.path")? {
                 let size = getters[1].get(row_index, "scanFile.size")?;
+                let modification_time = getters[2].get(row_index, "scanFile.modificationTime")?;
                 let stats: Option<String> = getters[3].get_opt(row_index, "scanFile.stats")?;
                 let stats: Option<Stats> =
                     stats.and_then(|json| match serde_json::from_str(json.as_str()) {
@@ -214,6 +231,7 @@ impl<T> RowVisitor for ScanFileVisitor<'_, T> {
                     &mut self.context,
                     path,
                     size,
+                    modification_time,
                     stats,
                     dv_info,
                     get_transform_for_row(row_index, self.transforms),
@@ -244,6 +262,7 @@ mod tests {
         context: &mut TestContext,
         path: &str,
         size: i64,
+        _modification_time: i64,
         stats: Option<Stats>,
         dv_info: DvInfo,
         transform: Option<ExpressionRef>,

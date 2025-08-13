@@ -176,6 +176,53 @@ impl LogSegment {
         LogSegment::try_new(listed_files, log_root, time_travel_version)
     }
 
+    /// Constructs a minimal [`LogSegment`] for Unity Catalog managed tables without listing files.
+    /// This is used when we have limited S3 permissions and know the current version from UC API.
+    ///
+    /// # Parameters
+    /// - `log_root`: URL to the _delta_log directory
+    /// - `known_version`: The current version of the table from UC get_commits API
+    #[internal_api]
+    pub(crate) fn for_uc_managed_table(log_root: Url, known_version: Version) -> DeltaResult<Self> {
+        // Debug logging
+        eprintln!(
+            "DEBUG: for_uc_managed_table called with log_root: {}",
+            log_root
+        );
+
+        // For UC managed tables after creation, we know version 0 exists (the initial metadata)
+        // We construct a LogSegment with just that commit file so metadata can be read
+        let version_0_filename = format!("{:020}.json", 0);
+        let version_0_url = log_root.join(&version_0_filename)?;
+
+        eprintln!("DEBUG: version_0_url: {}", version_0_url);
+
+        let version_0_meta = FileMeta {
+            location: version_0_url.clone(),
+            last_modified: 0, // We don't have this info without listing
+            size: 0,          // We don't have this info without listing
+        };
+
+        // Create a ParsedLogPath from the FileMeta
+        let version_0_parsed = ParsedLogPath {
+            location: version_0_meta,
+            filename: version_0_filename.clone(),
+            extension: "json".to_string(),
+            version: 0,
+            file_type: LogPathFileType::Commit,
+        };
+
+        Ok(LogSegment {
+            end_version: known_version,
+            checkpoint_version: None, // No checkpoint for initial table
+            log_root,
+            ascending_commit_files: vec![version_0_parsed], // Include version 0 for metadata/protocol
+            ascending_compaction_files: Vec::new(),
+            checkpoint_parts: Vec::new(),
+            latest_crc_file: None,
+        })
+    }
+
     /// Constructs a [`LogSegment`] to be used for `TableChanges`. For a TableChanges between versions
     /// `start_version` and `end_version`: Its LogSegment is made of zero checkpoints and all commits
     /// between versions `start_version` (inclusive) and `end_version` (inclusive). If no `end_version`

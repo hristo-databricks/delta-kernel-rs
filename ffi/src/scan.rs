@@ -418,6 +418,7 @@ fn rust_callback(
     context: &mut ContextWrapper,
     path: &str,
     size: i64,
+    _modification_time: i64,
     kernel_stats: Option<delta_kernel::scan::state::Stats>,
     dv_info: DvInfo,
     transform: Option<ExpressionRef>,

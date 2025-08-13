@@ -348,6 +348,8 @@ fn read_scan_file(
         let result = ScanResult {
             raw_data: logical,
             raw_mask: sv,
+            raw_row_indices: None, // Table changes scan doesn't track raw indices yet
+            file_path: scan_file.path.clone(),
         };
         selection_vector = rest;
         Ok(result)

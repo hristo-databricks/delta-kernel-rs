@@ -21,6 +21,7 @@
 
 pub mod client;
 pub mod config;
+pub mod credential_provider;
 pub mod error;
 pub mod models;
 
@@ -29,6 +30,7 @@ mod tests;
 
 pub use client::{UCClient, UCClientBuilder};
 pub use config::{ClientConfig, ClientConfigBuilder};
+pub use credential_provider::{configure_object_store_with_credentials, UCCredentialProvider};
 pub use error::{Error, Result};
 
 #[doc(hidden)]

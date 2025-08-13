@@ -40,6 +40,8 @@ pub struct DefaultEngine<E: TaskExecutor> {
     json: Arc<DefaultJsonHandler<E>>,
     parquet: Arc<DefaultParquetHandler<E>>,
     evaluation: Arc<ArrowEvaluationHandler>,
+    /// The table root path within the object store (if any)
+    table_root_path: Option<object_store::path::Path>,
 }
 
 impl<E: TaskExecutor> DefaultEngine<E> {
@@ -60,8 +62,12 @@ impl<E: TaskExecutor> DefaultEngine<E> {
         V: Into<String>,
     {
         // table root is the path of the table in the ObjectStore
-        let (object_store, _table_root) = parse_url_opts(table_root, options)?;
-        Ok(Self::new(Arc::new(object_store), task_executor))
+        let (object_store, table_root_path) = parse_url_opts(table_root, options)?;
+        Ok(Self::new_with_path(
+            Arc::new(object_store),
+            task_executor,
+            Some(table_root_path),
+        ))
     }
 
     /// Create a new [`DefaultEngine`] instance
@@ -71,6 +77,21 @@ impl<E: TaskExecutor> DefaultEngine<E> {
     /// - `object_store`: The object store to use.
     /// - `task_executor`: Used to spawn async IO tasks. See [executor::TaskExecutor].
     pub fn new(object_store: Arc<DynObjectStore>, task_executor: Arc<E>) -> Self {
+        Self::new_with_path(object_store, task_executor, None)
+    }
+
+    /// Create a new [`DefaultEngine`] instance with a table root path
+    ///
+    /// # Parameters
+    ///
+    /// - `object_store`: The object store to use.
+    /// - `task_executor`: Used to spawn async IO tasks. See [executor::TaskExecutor].
+    /// - `table_root_path`: Optional path prefix within the object store
+    pub fn new_with_path(
+        object_store: Arc<DynObjectStore>,
+        task_executor: Arc<E>,
+        table_root_path: Option<object_store::path::Path>,
+    ) -> Self {
         Self {
             storage: Arc::new(ObjectStoreStorageHandler::new(
                 object_store.clone(),
@@ -86,6 +107,7 @@ impl<E: TaskExecutor> DefaultEngine<E> {
             )),
             object_store,
             evaluation: Arc::new(ArrowEvaluationHandler {}),
+            table_root_path,
         }
     }
 
@@ -117,6 +139,46 @@ impl<E: TaskExecutor> DefaultEngine<E> {
                 data_change,
             )
             .await
+    }
+
+    pub async fn write_parquet_with_dv(
+        &self,
+        data: &ArrowEngineData,
+        write_context: &WriteContext,
+        partition_values: HashMap<String, String>,
+        data_change: bool,
+        serialized_dv: String, // z85 encoded
+        size_before_encoding: i32,
+        cardinality: i64, // number of removed rows in dv.
+    ) -> DeltaResult<Box<dyn EngineData>> {
+        let transform = write_context.logical_to_physical();
+        let input_schema = Schema::try_from_arrow(data.record_batch().schema())?;
+        let output_schema = write_context.schema();
+        let logical_to_physical_expr = self.evaluation_handler().new_expression_evaluator(
+            input_schema.into(),
+            transform.clone(),
+            output_schema.clone().into(),
+        );
+        let physical_data = logical_to_physical_expr.evaluate(data)?;
+        self.parquet
+            .write_parquet_file_with_dv(
+                write_context.target_dir(),
+                physical_data,
+                partition_values,
+                data_change,
+                serialized_dv,
+                size_before_encoding,
+                cardinality,
+            )
+            .await
+    }
+
+    pub async fn write_remove_parquet(
+        &self,
+        file_meta: &crate::FileMeta,
+    ) -> DeltaResult<Box<dyn EngineData>> {
+        let file_meta = parquet::DataFileMetadata::new(file_meta.clone(), 0); // num_records not needed for remove
+        file_meta.as_remove_record_batch()
     }
 }
 

@@ -8,6 +8,7 @@ use url::Url;
 use crate::config::{ClientConfig, ClientConfigBuilder};
 use crate::error::{Error, Result};
 use crate::models::commits::{CommitsRequest, CommitsResponse};
+use crate::models::create_table::CreateTableRequest;
 use crate::models::credentials::{CredentialsRequest, Operation, TemporaryTableCredentials};
 use crate::models::tables::TablesResponse;
 
@@ -87,11 +88,32 @@ impl UCClient {
         let url = self.base_url.join("temporary-table-credentials")?;
 
         let request_body = CredentialsRequest::new(table_id, operation);
+
         let response = self
             .execute_with_retry(|| self.client.post(url.clone()).json(&request_body).send())
             .await?;
 
         self.handle_response(response).await
+    }
+
+    #[instrument(skip(self))]
+    pub async fn create_table(&self, request: CreateTableRequest) -> Result<TablesResponse> {
+        let url = self.base_url.join("tables")?;
+
+        let response = self
+            .execute_with_retry(|| self.client.post(url.clone()).json(&request).send())
+            .await?;
+
+        self.handle_response(response).await
+    }
+
+    #[instrument(skip(self))]
+    pub async fn table_exists(&self, full_name: &str) -> Result<bool> {
+        match self.get_table(full_name).await {
+            Ok(_) => Ok(true),
+            Err(Error::TableNotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     async fn execute_with_retry<F, Fut>(&self, f: F) -> Result<Response>
