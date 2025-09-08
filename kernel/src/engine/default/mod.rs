@@ -40,8 +40,6 @@ pub struct DefaultEngine<E: TaskExecutor> {
     json: Arc<DefaultJsonHandler<E>>,
     parquet: Arc<DefaultParquetHandler<E>>,
     evaluation: Arc<ArrowEvaluationHandler>,
-    /// The table root path within the object store (if any)
-    table_root_path: Option<object_store::path::Path>,
 }
 
 impl<E: TaskExecutor> DefaultEngine<E> {
@@ -62,11 +60,10 @@ impl<E: TaskExecutor> DefaultEngine<E> {
         V: Into<String>,
     {
         // table root is the path of the table in the ObjectStore
-        let (object_store, table_root_path) = parse_url_opts(table_root, options)?;
+        let (object_store, _table_root_path) = parse_url_opts(table_root, options)?;
         Ok(Self::new_with_path(
             Arc::new(object_store),
             task_executor,
-            Some(table_root_path),
         ))
     }
 
@@ -77,7 +74,7 @@ impl<E: TaskExecutor> DefaultEngine<E> {
     /// - `object_store`: The object store to use.
     /// - `task_executor`: Used to spawn async IO tasks. See [executor::TaskExecutor].
     pub fn new(object_store: Arc<DynObjectStore>, task_executor: Arc<E>) -> Self {
-        Self::new_with_path(object_store, task_executor, None)
+        Self::new_with_path(object_store, task_executor)
     }
 
     /// Create a new [`DefaultEngine`] instance with a table root path
@@ -86,11 +83,9 @@ impl<E: TaskExecutor> DefaultEngine<E> {
     ///
     /// - `object_store`: The object store to use.
     /// - `task_executor`: Used to spawn async IO tasks. See [executor::TaskExecutor].
-    /// - `table_root_path`: Optional path prefix within the object store
     pub fn new_with_path(
         object_store: Arc<DynObjectStore>,
         task_executor: Arc<E>,
-        table_root_path: Option<object_store::path::Path>,
     ) -> Self {
         Self {
             storage: Arc::new(ObjectStoreStorageHandler::new(
@@ -107,7 +102,6 @@ impl<E: TaskExecutor> DefaultEngine<E> {
             )),
             object_store,
             evaluation: Arc::new(ArrowEvaluationHandler {}),
-            table_root_path,
         }
     }
 

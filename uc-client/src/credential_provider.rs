@@ -1,6 +1,6 @@
 use crate::client::UCClient;
 use crate::error::Result;
-use crate::models::credentials::{AwsTempCredentials, Operation, TemporaryTableCredentials};
+use crate::models::credentials::{Operation, TemporaryTableCredentials};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
