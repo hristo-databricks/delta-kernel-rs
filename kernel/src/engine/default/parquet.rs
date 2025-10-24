@@ -73,7 +73,12 @@ impl DataFileMetadata {
         let add_files_schema = crate::transaction::add_files_schema();
 
         // create the record batch of the write metadata
-        let path = Arc::new(StringArray::from(vec![location.to_string()]));
+        // For Delta format compatibility, store only the relative filename, not the full URL
+        let filename = location
+            .path_segments()
+            .and_then(|segments| segments.last())
+            .unwrap_or("unknown.parquet");
+        let path = Arc::new(StringArray::from(vec![filename.to_string()]));
         let key_builder = StringBuilder::new();
         let val_builder = StringBuilder::new();
         let names = MapFieldNames {
